@@ -33,4 +33,8 @@ export type {
   MigrationStatus,
   MigrationStore,
 } from "./types";
-export { appearsToContainSecret, redactErrorMessage } from "./types";
+export {
+  MigrationLockHeldError,
+  appearsToContainSecret,
+  redactErrorMessage,
+} from "./types";

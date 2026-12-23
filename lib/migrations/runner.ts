@@ -14,8 +14,10 @@
  *
  * The runner is store-agnostic: it drives any MigrationStore implementation
  * (MemoryMigrationStore for offline rehearsals; a reviewed Postgres store, once one lands, for
- * `--live` runs). Concurrency safety is delegated to the store, which must
- * serialize runs (e.g. via a Postgres advisory lock).
+ * `--live` runs). Each migrateUp/migrateDown run acquires the store's exclusive
+ * lock before planning and releases it on every exit path, so concurrent runs
+ * cannot both plan and apply the same version. Stores fail fast with
+ * MigrationLockHeldError when another run already holds the lock.
  */
 
 import { checksumMigration } from "./checksum";
@@ -210,6 +212,18 @@ export async function migrateUp(
   store: MigrationStore,
   options: RunnerOptions = {},
 ): Promise<MigrateResult> {
+  await store.acquireLock();
+  try {
+    return await runMigrateUp(store, options);
+  } finally {
+    await store.releaseLock();
+  }
+}
+
+async function runMigrateUp(
+  store: MigrationStore,
+  options: RunnerOptions,
+): Promise<MigrateResult> {
   const failFast = options.failFast !== false;
   const nowMs = options.nowMs ?? (() => Date.now());
   const { applied } = await assertReadyForRun(store, options);
@@ -275,6 +289,18 @@ export async function migrateUp(
 export async function migrateDown(
   store: MigrationStore,
   options: RunnerOptions & { steps?: number; toVersion?: number | null } = {},
+): Promise<MigrateResult> {
+  await store.acquireLock();
+  try {
+    return await runMigrateDown(store, options);
+  } finally {
+    await store.releaseLock();
+  }
+}
+
+async function runMigrateDown(
+  store: MigrationStore,
+  options: RunnerOptions & { steps?: number; toVersion?: number | null },
 ): Promise<MigrateResult> {
   const failFast = options.failFast !== false;
   const nowMs = options.nowMs ?? (() => Date.now());

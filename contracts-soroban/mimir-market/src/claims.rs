@@ -1,6 +1,6 @@
 //! Claim lifecycle: create, challenge, cancel.
 
-use soroban_sdk::{Address, Env, String, Vec};
+use soroban_sdk::{Address, BytesN, Env, String, Vec};
 
 use crate::claim_history;
 use crate::escrow;
@@ -33,6 +33,19 @@ pub fn get_claim_statement(env: &Env, claim_id: u64) -> Result<ClaimStatement, E
         deadline: claim.deadline,
         digest,
     })
+}
+
+/// v2 statement digest: the v1 digest bound to this contract, the network and
+/// the claim id. An unknown id fails with `ClaimNotFound`.
+pub fn get_claim_statement_digest_v2(env: &Env, claim_id: u64) -> Result<BytesN<32>, Error> {
+    let statement = get_claim_statement(env, claim_id)?;
+    Ok(util::claim_statement_digest_v2(
+        env,
+        &env.ledger().network_id(),
+        &env.current_contract_address(),
+        claim_id,
+        &statement.digest,
+    ))
 }
 
 pub fn create_claim(env: &Env, creator: Address, params: CreateParams) -> Result<u64, Error> {
@@ -392,7 +405,7 @@ pub fn transition_deadline(env: &Env, claim_id: u64) -> Result<(), Error> {
     // hold a parked balance from an earlier settlement that is not this refund.
     let usdc = storage::usdc(env)?;
     let pending_before = storage::withdrawable(env, &creator);
-    escrow::push_or_park(env, &usdc, &creator, refund);
+    escrow::push_or_park(env, &usdc, &creator, refund)?;
 
     events::ClaimCancelled {
         id: claim_id,
@@ -498,7 +511,7 @@ pub fn cancel_claim(env: &Env, claim_id: u64) -> Result<(), Error> {
     // The event reports the DELTA: the creator may already hold a parked
     // balance from an earlier settlement, and that is not this refund.
     let pending_before = storage::withdrawable(env, &creator);
-    escrow::push_or_park(env, &usdc, &creator, refund);
+    escrow::push_or_park(env, &usdc, &creator, refund)?;
 
     events::ClaimCancelled {
         id: claim_id,

@@ -87,6 +87,31 @@ export interface ChallengerRow {
   potential_payout: number;
 }
 
+export type ClaimOrder = "id_desc" | "updated_desc" | "deadline_asc" | "deadline_desc";
+export type ClaimKeysetCursor = { key: number; id: number };
+
+export function claimCursorPosition(
+  row: Pick<ClaimRow, "id" | "updated_at" | "deadline">,
+  order: ClaimOrder = "id_desc",
+): ClaimKeysetCursor {
+  return { key: order === "updated_desc" ? row.updated_at : order === "id_desc" ? row.id : row.deadline, id: row.id };
+}
+
+export function claimCursorPredicate(order: ClaimOrder, cursor: number | ClaimKeysetCursor): { sql: string; args: number[] } {
+  const id = typeof cursor === "number" ? cursor : cursor.id;
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Invalid claim cursor ID");
+  if (order === "id_desc") {
+    if (typeof cursor !== "number" && cursor.key !== id) throw new Error("Invalid claim cursor key");
+    return { sql: "id < ?", args: [id] };
+  }
+  if (typeof cursor === "number" || !Number.isSafeInteger(cursor.key) || cursor.key < 0) {
+    throw new Error("A sort key is required for this claim cursor");
+  }
+  const column = order === "updated_desc" ? "updated_at" : "deadline";
+  const op = order === "deadline_asc" ? ">" : "<";
+  return { sql: `(${column} ${op} ? OR (${column} = ? AND id < ?))`, args: [cursor.key, cursor.key, id] };
+}
+
 export interface ClaimFilters {
   ids?: number[];
   creator?: string;
@@ -96,8 +121,8 @@ export interface ClaimFilters {
   visibility?: string;
   isFinal?: boolean;
   limit?: number;
-  cursor?: number;
-  orderBy?: "id_desc" | "updated_desc" | "deadline_asc" | "deadline_desc";
+  cursor?: number | ClaimKeysetCursor;
+  orderBy?: ClaimOrder;
 }
 
 export interface ChallengeOpportunityRow {
@@ -1155,12 +1180,14 @@ export async function getClaimsByFilter(filters: ClaimFilters = {}): Promise<Cla
       break;
     case "id_desc":
     default:
-      if (typeof filters.cursor === "number") {
-        clauses.push("id < ?");
-        args.push(filters.cursor);
-      }
       orderBy = "ORDER BY id DESC";
       break;
+  }
+
+  if (filters.cursor !== undefined) {
+    const predicate = claimCursorPredicate(filters.orderBy ?? "id_desc", filters.cursor);
+    clauses.push(predicate.sql);
+    args.push(...predicate.args);
   }
 
   const limitClause =
@@ -3000,8 +3027,64 @@ function mapAgentRecords(
 // serialise on the row, so neither can read a stale count and both increment.
 
 /**
+ * Atomically check and increment the bucket for (dimension, key, windowStart)
+ * only when the current count is below `limit`. Returns `{ allowed, count }`.
+ *
+ * Refused requests do not modify `count` or extend `expires_at`, so a burst
+ * past the limit cannot charge a bucket or push the window reset forward.
+ */
+export async function tryConsumeRateLimit(args: {
+  dimension: string;
+  key: string;
+  windowStart: number;
+  expiresAt: number;
+  limit: number;
+}, pool?: Pool): Promise<{ allowed: boolean; count: number }> {
+  if (args.limit <= 0) {
+    return { allowed: false, count: 0 };
+  }
+  const db = pool ?? (await getDb());
+  const result = await execute(db, {
+    sql: `INSERT INTO rate_limit_buckets (dimension, bucket_key, window_start, count, expires_at)
+      VALUES ($1, $2, $3, 1, $4)
+      ON CONFLICT(dimension, bucket_key, window_start) DO UPDATE SET
+        count = rate_limit_buckets.count + 1,
+        expires_at = GREATEST(rate_limit_buckets.expires_at, excluded.expires_at)
+      WHERE rate_limit_buckets.count < $5
+      RETURNING count`,
+    args: [args.dimension, args.key, args.windowStart, args.expiresAt, args.limit],
+  });
+  const row = result.rows[0];
+  if (!row) {
+    return { allowed: false, count: args.limit };
+  }
+  return { allowed: true, count: getNumber((row as Record<string, unknown>).count) };
+}
+
+/**
+ * Release one consumed slot from a bucket (used to roll back earlier buckets
+ * when a later bucket in the same multi-bucket `consume()` call refuses).
+ */
+export async function releaseRateLimit(args: {
+  dimension: string;
+  key: string;
+  windowStart: number;
+}, pool?: Pool): Promise<void> {
+  const db = pool ?? (await getDb());
+  await execute(db, {
+    sql: `UPDATE rate_limit_buckets
+      SET count = GREATEST(0, count - 1)
+      WHERE dimension = $1 AND bucket_key = $2 AND window_start = $3`,
+    args: [args.dimension, args.key, args.windowStart],
+  });
+}
+
+/**
  * Increment the bucket for (dimension, key, windowStart) and return the new
  * count. `expiresAt` is epoch ms at which the row becomes garbage.
+ *
+ * Kept for unconditional increment callers; `tryConsumeRateLimit` should be
+ * used when enforcing a limit atomically.
  *
  * The window is part of the primary key, so a request landing in a new window
  * inserts a fresh row at count 1 rather than resetting the old one — a reset
@@ -3045,10 +3128,13 @@ export async function pruneExpiredRateLimits(now: number): Promise<number> {
 
 /**
  * Postgres-backed `RateLimitStore`. Constructed by `lib/api/rate-limit.ts` when
- * `RATE_LIMIT_STORE=postgres` is set; the caller is responsible for falling
- * back to the in-memory store on any error thrown here.
+ * `RATE_LIMIT_STORE=postgres` is set. Any load failure is logged (redacted) and
+ * surfaced on `/api/health` while falling back to the per-process memory store.
  */
-export function createPostgresRateLimitStore(): RateLimitStore {
+export function createPostgresRateLimitStore(options?: {
+  getPool?: () => Promise<Pool>;
+}): RateLimitStore {
+  const getPool = options?.getPool ?? getDb;
   // Fixed windows aligned to the window size, so every instance computes the
   // same window_start for a given request time and shares one row.
   const windowOf = (key: string, windowMs: number, now: number) => {
@@ -3058,7 +3144,7 @@ export function createPostgresRateLimitStore(): RateLimitStore {
   return {
     async peek(key, windowMs, now) {
       const w = windowOf(key, windowMs, now);
-      const pool = await getDb();
+      const pool = await getPool();
       const result = await execute(pool, {
         sql: "SELECT count FROM rate_limit_buckets WHERE dimension = ? AND bucket_key = ? AND window_start = ?",
         args: [w.dimension, w.key, w.windowStart],
@@ -3068,11 +3154,40 @@ export function createPostgresRateLimitStore(): RateLimitStore {
     },
     async increment(key, windowMs, now) {
       const w = windowOf(key, windowMs, now);
-      const count = await consumeRateLimit(w);
-      return { count, windowStartedAt: w.windowStart };
+      const pool = await getPool();
+      const result = await execute(pool, {
+        sql: `INSERT INTO rate_limit_buckets (dimension, bucket_key, window_start, count, expires_at)
+          VALUES (?, ?, ?, 1, ?)
+          ON CONFLICT(dimension, bucket_key, window_start) DO UPDATE SET
+            count = rate_limit_buckets.count + 1,
+            expires_at = GREATEST(rate_limit_buckets.expires_at, excluded.expires_at)
+          RETURNING count`,
+        args: [w.dimension, w.key, w.windowStart, w.expiresAt],
+      });
+      const row = result.rows[0];
+      return { count: row ? getNumber((row as Record<string, unknown>).count) : 0, windowStartedAt: w.windowStart };
+    },
+    async tryConsume(key, windowMs, limit, now) {
+      const w = windowOf(key, windowMs, now);
+      if (limit <= 0) {
+        return { allowed: false, count: 0, windowStartedAt: w.windowStart };
+      }
+      const pool = await getPool();
+      const result = await tryConsumeRateLimit({ ...w, limit }, pool);
+      return { allowed: result.allowed, count: result.count, windowStartedAt: w.windowStart };
+    },
+    async release(key, _windowMs, windowStartedAt) {
+      const dimension = key.slice(0, key.indexOf(":"));
+      const pool = await getPool();
+      await releaseRateLimit({ dimension, key, windowStart: windowStartedAt }, pool);
     },
     async prune(now) {
-      return pruneExpiredRateLimits(now);
+      const pool = await getPool();
+      const result = await pool.query(
+        "DELETE FROM rate_limit_buckets WHERE expires_at <= $1",
+        [now],
+      );
+      return result.rowCount ?? 0;
     },
   };
 }

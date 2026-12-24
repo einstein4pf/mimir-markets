@@ -214,63 +214,70 @@ pub fn lifetime_fees_accrued(env: &Env) -> i128 {
     amount(env, DataKey::FeesAccrued)
 }
 
-pub fn add_lifetime_fees_accrued(env: &Env, delta: i128) {
-    let next = lifetime_fees_accrued(env) + delta;
+pub fn add_lifetime_fees_accrued(env: &Env, delta: i128) -> Result<(), Error> {
+    let next = lifetime_fees_accrued(env).checked_add(delta).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::FeesAccrued, &next);
+    Ok(())
 }
 
 pub fn lifetime_fees_claimed(env: &Env) -> i128 {
     amount(env, DataKey::FeesClaimed)
 }
 
-pub fn add_lifetime_fees_claimed(env: &Env, delta: i128) {
-    let next = lifetime_fees_claimed(env) + delta;
+pub fn add_lifetime_fees_claimed(env: &Env, delta: i128) -> Result<(), Error> {
+    let next = lifetime_fees_claimed(env).checked_add(delta).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::FeesClaimed, &next);
+    Ok(())
 }
 
 pub fn platform_fees_accrued(env: &Env) -> i128 {
     amount(env, DataKey::PlatformFeesAccrued)
 }
 
-pub fn add_platform_fees_accrued(env: &Env, delta: i128) {
-    let next = platform_fees_accrued(env) + delta;
+pub fn add_platform_fees_accrued(env: &Env, delta: i128) -> Result<(), Error> {
+    let next = platform_fees_accrued(env).checked_add(delta).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::PlatformFeesAccrued, &next);
+    Ok(())
 }
 
 pub fn platform_fees_claimed(env: &Env) -> i128 {
     amount(env, DataKey::PlatformFeesClaimed)
 }
 
-pub fn add_platform_fees_claimed(env: &Env, delta: i128) {
-    let next = platform_fees_claimed(env) + delta;
+pub fn add_platform_fees_claimed(env: &Env, delta: i128) -> Result<(), Error> {
+    let next = platform_fees_claimed(env).checked_add(delta).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::PlatformFeesClaimed, &next);
+    Ok(())
 }
 
 pub fn agent_owner_fees_accrued(env: &Env) -> i128 {
     amount(env, DataKey::AgentOwnerFeesAccrued)
 }
 
-pub fn add_agent_owner_fees_accrued(env: &Env, delta: i128) {
-    let next = agent_owner_fees_accrued(env) + delta;
+pub fn add_agent_owner_fees_accrued(env: &Env, delta: i128) -> Result<(), Error> {
+    let next = agent_owner_fees_accrued(env).checked_add(delta).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::AgentOwnerFeesAccrued, &next);
+    Ok(())
 }
 
 pub fn agent_owner_fees_claimed(env: &Env) -> i128 {
     amount(env, DataKey::AgentOwnerFeesClaimed)
 }
 
-pub fn add_agent_owner_fees_claimed(env: &Env, delta: i128) {
-    let next = agent_owner_fees_claimed(env) + delta;
+pub fn add_agent_owner_fees_claimed(env: &Env, delta: i128) -> Result<(), Error> {
+    let next = agent_owner_fees_claimed(env).checked_add(delta).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::AgentOwnerFeesClaimed, &next);
+    Ok(())
 }
 
 pub fn total_withdrawable(env: &Env) -> i128 {
     amount(env, DataKey::TotalWithdrawable)
 }
 
-pub fn add_total_withdrawable(env: &Env, delta: i128) {
-    let next = total_withdrawable(env) + delta;
+pub fn add_total_withdrawable(env: &Env, delta: i128) -> Result<(), Error> {
+    let next = total_withdrawable(env).checked_add(delta).ok_or(Error::Overflow)?;
     env.storage().instance().set(&DataKey::TotalWithdrawable, &next);
+    Ok(())
 }
 
 pub fn sub_total_withdrawable(env: &Env, delta: i128) {
@@ -540,11 +547,14 @@ pub fn withdrawable(env: &Env, who: &Address) -> i128 {
     address_i128(env, DataKey::Withdrawable(who.clone()))
 }
 
-pub fn add_withdrawable(env: &Env, who: &Address, delta: i128) {
+pub fn add_withdrawable(env: &Env, who: &Address, delta: i128) -> Result<(), Error> {
     let key = DataKey::Withdrawable(who.clone());
-    let next = address_i128(env, key.clone()) + delta;
+    let next = address_i128(env, key.clone()).checked_add(delta).ok_or(Error::Overflow)?;
+    // Check the total before writing either value, so an overflow leaves no partial state.
+    let next_total = total_withdrawable(env).checked_add(delta).ok_or(Error::Overflow)?;
     set_address_i128(env, key, next);
-    add_total_withdrawable(env, delta);
+    env.storage().instance().set(&DataKey::TotalWithdrawable, &next_total);
+    Ok(())
 }
 
 pub fn clear_withdrawable(env: &Env, who: &Address) {
@@ -581,10 +591,11 @@ pub fn accrued_fees(env: &Env, who: &Address) -> i128 {
     address_i128(env, DataKey::Accrued(who.clone()))
 }
 
-pub fn add_accrued_fees(env: &Env, who: &Address, delta: i128) {
+pub fn add_accrued_fees(env: &Env, who: &Address, delta: i128) -> Result<(), Error> {
     let key = DataKey::Accrued(who.clone());
-    let next = address_i128(env, key.clone()) + delta;
+    let next = address_i128(env, key.clone()).checked_add(delta).ok_or(Error::Overflow)?;
     set_address_i128(env, key, next);
+    Ok(())
 }
 
 pub fn clear_accrued_fees(env: &Env, who: &Address) {
@@ -602,10 +613,11 @@ pub fn get_claimed_fees(env: &Env, who: &Address) -> i128 {
     address_i128(env, DataKey::ClaimedFees(who.clone()))
 }
 
-pub fn add_claimed_fees(env: &Env, who: &Address, delta: i128) {
+pub fn add_claimed_fees(env: &Env, who: &Address, delta: i128) -> Result<(), Error> {
     let key = DataKey::ClaimedFees(who.clone());
-    let next = address_i128(env, key.clone()) + delta;
+    let next = address_i128(env, key.clone()).checked_add(delta).ok_or(Error::Overflow)?;
     set_address_i128(env, key, next);
+    Ok(())
 }
 
 pub fn accrued_class_fees(env: &Env, who: &Address, class: FeeRecipientClass) -> i128 {
@@ -615,19 +627,20 @@ pub fn accrued_class_fees(env: &Env, who: &Address, class: FeeRecipientClass) ->
     }
 }
 
-pub fn add_accrued_class_fees(env: &Env, who: &Address, class: FeeRecipientClass, delta: i128) {
+pub fn add_accrued_class_fees(env: &Env, who: &Address, class: FeeRecipientClass, delta: i128) -> Result<(), Error> {
     match class {
         FeeRecipientClass::Platform => {
             let key = DataKey::AccruedPlatform(who.clone());
-            let next = address_i128(env, key.clone()) + delta;
+            let next = address_i128(env, key.clone()).checked_add(delta).ok_or(Error::Overflow)?;
             set_address_i128(env, key, next);
         }
         FeeRecipientClass::AgentOwner => {
             let key = DataKey::AccruedAgentOwner(who.clone());
-            let next = address_i128(env, key.clone()) + delta;
+            let next = address_i128(env, key.clone()).checked_add(delta).ok_or(Error::Overflow)?;
             set_address_i128(env, key, next);
         }
     }
+    Ok(())
 }
 
 pub fn clear_accrued_class_fees(env: &Env, who: &Address) -> (i128, i128) {
@@ -711,4 +724,37 @@ pub fn set_claim_history_entry(env: &Env, entry: &ClaimTransition) {
     env.storage()
         .persistent()
         .extend_ttl(&key, BUMP_THRESHOLD, BUMP_EXTEND);
+}
+
+/// Extend the TTL of one history entry if it is still present.
+///
+/// Returns `true` when the entry existed and was bumped, `false` when it is
+/// absent (never written or archived after its TTL lapsed). Never writes or
+/// creates an entry, so it is safe to call on archived gaps.
+pub fn bump_claim_history_entry(env: &Env, id: u64, seq: u32) -> bool {
+    let key = DataKey::ClaimHistoryEntry(id, seq);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, BUMP_THRESHOLD, BUMP_EXTEND);
+        true
+    } else {
+        false
+    }
+}
+
+/// Extend the TTL of a claim's history head if it is still present.
+///
+/// Returns `true` when the head existed and was bumped, `false` otherwise.
+/// Never writes or creates an entry.
+pub fn bump_claim_history_head(env: &Env, id: u64) -> bool {
+    let key = DataKey::ClaimHistoryHead(id);
+    if env.storage().persistent().has(&key) {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, BUMP_THRESHOLD, BUMP_EXTEND);
+        true
+    } else {
+        false
+    }
 }

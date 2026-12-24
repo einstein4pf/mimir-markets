@@ -47,16 +47,16 @@ pub fn pull(env: &Env, usdc: &Address, from: &Address, amount: i128) -> Result<(
 /// no blacklist, but a frozen or authorization-revoked trustline makes the SAC
 /// transfer fail the same way — so the pull fallback is kept, using `try_` to
 /// recover from the sub-call failure rather than propagating it.
-pub fn push_or_park(env: &Env, usdc: &Address, to: &Address, amount: i128) {
+pub fn push_or_park(env: &Env, usdc: &Address, to: &Address, amount: i128) -> Result<(), Error> {
     if amount == 0 {
-        return;
+        return Ok(());
     }
     let client = token::TokenClient::new(env, usdc);
     let here = env.current_contract_address();
     match client.try_transfer(&here, to, &amount) {
         Ok(Ok(())) => {}
         _ => {
-            storage::add_withdrawable(env, to, amount);
+            storage::add_withdrawable(env, to, amount)?;
             events::WithdrawalPending {
                 to: to.clone(),
                 amount,
@@ -64,6 +64,7 @@ pub fn push_or_park(env: &Env, usdc: &Address, to: &Address, amount: i128) {
             .publish(env);
         }
     }
+    Ok(())
 }
 
 /// Push a payout, propagating failure. Used by the pull endpoints, where the
@@ -91,12 +92,18 @@ pub struct FeeBalance {
 }
 
 /// Build a [`FeeBalance`] from accrued and claimed atomic amounts.
-pub fn fee_balance(accrued: i128, claimed: i128) -> FeeBalance {
-    FeeBalance {
+/// Returns `Error::FeeLedgerInconsistent` when `claimed > accrued` or either
+/// amount is negative.
+pub fn fee_balance(accrued: i128, claimed: i128) -> Result<FeeBalance, Error> {
+    if accrued < 0 || claimed < 0 || claimed > accrued {
+        return Err(Error::FeeLedgerInconsistent);
+    }
+    let outstanding = accrued.checked_sub(claimed).ok_or(Error::Overflow)?;
+    Ok(FeeBalance {
         accrued,
         claimed,
-        outstanding: accrued - claimed,
-    }
+        outstanding,
+    })
 }
 
 /// Split `total` atomic USDC across `shares` (basis points summing to 10_000).
@@ -142,10 +149,11 @@ pub fn balance(env: &Env, usdc: &Address) -> i128 {
 #[cfg(test)]
 mod fee_balance_tests {
     use super::fee_balance;
+    use crate::types::Error;
 
     #[test]
     fn no_accrual_is_all_zero() {
-        let b = fee_balance(0, 0);
+        let b = fee_balance(0, 0).unwrap();
         assert_eq!(b.accrued, 0);
         assert_eq!(b.claimed, 0);
         assert_eq!(b.outstanding, 0);
@@ -153,15 +161,22 @@ mod fee_balance_tests {
 
     #[test]
     fn fully_claimed_differs_from_no_accrual() {
-        let b = fee_balance(5_000_000, 5_000_000);
+        let b = fee_balance(5_000_000, 5_000_000).unwrap();
         assert_eq!(b.outstanding, 0);
-        assert_ne!(b, fee_balance(0, 0));
+        assert_ne!(b, fee_balance(0, 0).unwrap());
     }
 
     #[test]
     fn partially_claimed_is_exact() {
-        let b = fee_balance(10_000_000, 3_500_000);
+        let b = fee_balance(10_000_000, 3_500_000).unwrap();
         assert_eq!(b.outstanding, 6_500_000);
+    }
+
+    #[test]
+    fn claimed_exceeding_accrued_returns_inconsistent_error() {
+        assert_eq!(fee_balance(0, 1), Err(Error::FeeLedgerInconsistent));
+        assert_eq!(fee_balance(5_000_000, 5_000_001), Err(Error::FeeLedgerInconsistent));
+        assert_eq!(fee_balance(-1, 0), Err(Error::FeeLedgerInconsistent));
     }
 }
 

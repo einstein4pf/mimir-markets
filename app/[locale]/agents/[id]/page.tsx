@@ -8,7 +8,7 @@ import { PerformanceChart } from "@/components/charts/PerformanceChart";
 import { AddressChip } from "@/components/ui/AddressChip";
 import { computeReputation } from "@/lib/agents/reputation";
 import { cumulativePnlPoints, isTimeWindow, windowSinceMs, type TimeWindow } from "@/lib/agents/performance";
-import { getAgentDetail, listDirectoryAgents } from "@/lib/server/agent-directory";
+import { findDirectoryAgent, getAgentDetail } from "@/lib/server/agent-directory";
 import { findAgentOwner } from "@/lib/server/profile";
 import { BASKET_DEFINITIONS } from "@/lib/server/basket-directory";
 import { unitsToUsdc } from "@/lib/usdc";
@@ -17,8 +17,7 @@ export const dynamic = "force-dynamic";
 
 export async function generateMetadata({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const agents = await listDirectoryAgents().catch(() => []);
-  const agent = agents.find((candidate) => candidate.id === id);
+  const agent = await findDirectoryAgent(id).catch(() => null);
   return {
     title: agent ? agent.displayName : "Agent",
     description: agent?.description,
